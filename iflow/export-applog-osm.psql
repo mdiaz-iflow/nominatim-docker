@@ -1,0 +1,50 @@
+\set ON_ERROR_STOP on
+BEGIN;
+SELECT set_config('app.tenant_id', :'tenant_id', true) AS tenant_context \gset
+
+CREATE TEMP TABLE applog_osm_nodes ON COMMIT DROP AS
+WITH parsed AS (
+    SELECT regexp_match(btrim((regexp_split_to_array(address, '[[:space:]]*,[[:space:]]*|[[:space:]]+-[[:space:]]+'))[1]), '^(.+)[[:space:]]+([0-9]{1,6})$') AS parts,
+           locality, province, postal_code, latitude, longitude
+    FROM core.applog_delivered_address
+    WHERE tenant_id = :'tenant_id'
+), normalized AS (
+    SELECT btrim(parts[1]) AS street, parts[2]::integer AS housenumber,
+           locality, province, postal_code, latitude, longitude,
+           lower(regexp_replace(translate(lower(btrim(parts[1])), 'áéíóúü', 'aeiouu'), '[[:space:]]+', ' ', 'g')) AS street_key,
+           lower(translate(lower(locality), 'áéíóúü', 'aeiouu')) AS locality_key,
+           lower(translate(lower(province), 'áéíóúü', 'aeiouu')) AS province_key
+    FROM parsed
+    WHERE parts IS NOT NULL AND parts[2]::integer > 0
+), unambiguous AS (
+    SELECT street_key, housenumber, locality_key, province_key, postal_code,
+           min(street) AS street, min(locality) AS locality, min(province) AS province,
+           min(latitude) AS latitude, min(longitude) AS longitude
+    FROM normalized
+    GROUP BY street_key, housenumber, locality_key, province_key, postal_code
+    HAVING min(latitude) = max(latitude) AND min(longitude) = max(longitude)
+)
+SELECT 4000000000000000 + ('x' || substr(md5(
+           jsonb_build_array(:'tenant_id', street_key, housenumber,
+                             locality_key, province_key, postal_code)::text
+       ), 1, 13))::bit(52)::bigint AS id,
+       street, housenumber, locality, province, postal_code, latitude, longitude
+FROM unambiguous;
+
+-- Reject collisions before emitting any file content.
+ALTER TABLE applog_osm_nodes ADD PRIMARY KEY (id);
+SELECT '<?xml version="1.0" encoding="UTF-8"?>';
+SELECT '<osm version="0.6" generator="IFLOW AppLog">';
+SELECT xmlelement(name node,
+           xmlattributes(id AS id, latitude AS lat, longitude AS lon, 1 AS version),
+           xmlelement(name tag, xmlattributes('addr:street' AS k, street AS v)),
+           xmlelement(name tag, xmlattributes('addr:housenumber' AS k, housenumber AS v)),
+           xmlelement(name tag, xmlattributes('addr:city' AS k, locality AS v)),
+           xmlelement(name tag, xmlattributes('addr:state' AS k, province AS v)),
+           xmlelement(name tag, xmlattributes('addr:postcode' AS k, postal_code AS v)),
+           xmlelement(name tag, xmlattributes('addr:country' AS k, 'AR' AS v)),
+           xmlelement(name tag, xmlattributes('source' AS k, 'IFLOW_APPLOG' AS v))
+       )::text
+FROM applog_osm_nodes ORDER BY id;
+SELECT '</osm>';
+COMMIT;
