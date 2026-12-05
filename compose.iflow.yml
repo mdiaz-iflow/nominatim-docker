@@ -9,7 +9,7 @@ services:
       PBF_URL: https://download.geofabrik.de/south-america/argentina-latest.osm.pbf
       REPLICATION_URL: https://download.geofabrik.de/south-america/argentina-updates/
       UPDATE_MODE: continuous
-      NOMINATIM_PASSWORD: ${SERVICE_PASSWORD_NOMINATIM:?}
+      NOMINATIM_PASSWORD: ${SERVICE_PASSWORD_64_NOMINATIM}
     volumes:
       - direcciones:/var/lib/postgresql/16/main
     networks:
