@@ -1,0 +1,23 @@
+services:
+  nominatim:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    shm_size: 1gb
+    environment:
+      PBF_URL: https://download.geofabrik.de/south-america/argentina-latest.osm.pbf
+      REPLICATION_URL: https://download.geofabrik.de/south-america/argentina-updates/
+      UPDATE_MODE: continuous
+      NOMINATIM_PASSWORD: ${SERVICE_PASSWORD_NOMINATIM:?}
+    volumes:
+      - direcciones:/var/lib/postgresql/16/main
+    networks:
+      geo-cotizador:
+        aliases: [geo-nominatim-iflow]
+volumes:
+  direcciones:
+networks:
+  geo-cotizador:
+    external: true
+    name: ${GEO_DOCKER_NETWORK:?Seleccionar la red de la instalacion}
