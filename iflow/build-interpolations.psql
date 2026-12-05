@@ -1,0 +1,75 @@
+\set ON_ERROR_STOP on
+BEGIN;
+CREATE TEMP TABLE anchor_input (
+    street text, street_key text, house integer, city text, state text,
+    postcode text, lon double precision, lat double precision
+);
+\copy anchor_input FROM 'anchors.csv' WITH (FORMAT csv, HEADER true)
+
+CREATE TEMP TABLE roads AS
+SELECT osm_id, geometry AS line,
+       trim(regexp_replace(translate(lower(name -> 'name'), 'áéíóúü', 'aeiouu'), '[^[:alnum:]]+', ' ', 'g')) AS street_key
+FROM placex
+WHERE country_code = 'ar' AND osm_type = 'W' AND class = 'highway'
+  AND ST_GeometryType(geometry) = 'ST_LineString' AND ST_NPoints(geometry) >= 2
+  AND name -> 'name' IS NOT NULL;
+CREATE INDEX ON roads USING gist(line);
+ANALYZE roads;
+
+CREATE TEMP TABLE app_log_segments AS
+WITH candidates AS (
+    SELECT a.*, r.osm_id, r.line, r.fraction, r.point
+    FROM anchor_input a
+    CROSS JOIN LATERAL (
+        SELECT ST_SetSRID(ST_MakePoint(a.lon, a.lat), 4326) AS point
+    ) p
+    CROSS JOIN LATERAL (
+        SELECT ranked.*
+        FROM (
+            SELECT road.osm_id, road.line, p.point, ST_LineLocatePoint(road.line, p.point) AS fraction,
+                   ST_Distance(road.line::geography, p.point::geography) AS meters,
+                   lead(ST_Distance(road.line::geography, p.point::geography))
+                       OVER (ORDER BY ST_Distance(road.line::geography, p.point::geography), road.osm_id) AS next_meters
+            FROM roads road
+            WHERE road.street_key = a.street_key AND road.line && ST_Expand(p.point, 0.0005)
+              AND ST_DWithin(road.line::geography, p.point::geography, 35)
+        ) ranked
+        ORDER BY ranked.meters, ranked.osm_id LIMIT 1
+    ) r
+    WHERE (r.next_meters IS NULL OR r.next_meters - r.meters >= 8)
+      AND r.fraction BETWEEN 0.01 AND 0.99
+), sides AS (
+    SELECT c.*,
+           sign((ST_X(t.finish) - ST_X(t.start)) * (lat - ST_Y(t.start))
+              - (ST_Y(t.finish) - ST_Y(t.start)) * (lon - ST_X(t.start))) AS side
+    FROM candidates c
+    CROSS JOIN LATERAL (
+        SELECT ST_LineInterpolatePoint(c.line, c.fraction - 0.001) AS start,
+               ST_LineInterpolatePoint(c.line, c.fraction + 0.001) AS finish
+    ) t
+    WHERE ST_Distance(ST_LineInterpolatePoint(c.line,c.fraction)::geography, point::geography) >= 2
+), grouped AS (
+    SELECT *, count(*) OVER (PARTITION BY osm_id, street_key, city, state, postcode, side, house) AS same_number
+    FROM sides WHERE side <> 0
+), pairs AS (
+    SELECT *, lead(house) OVER w AS next_house, lead(fraction) OVER w AS next_fraction,
+           lag(fraction) OVER w AS prior_fraction, lead(fraction, 2) OVER w AS following_fraction,
+           count(*) OVER (PARTITION BY osm_id, street_key, city, state, postcode, house % 2) AS parity_count,
+           count(*) OVER (PARTITION BY osm_id, street_key, city, state, postcode, house % 2, side) AS side_count
+    FROM grouped WHERE same_number = 1
+    WINDOW w AS (PARTITION BY osm_id, street_key, city, state, postcode, house % 2, side ORDER BY house)
+), segments AS (
+    SELECT *, CASE WHEN fraction < next_fraction THEN ST_LineSubstring(line, fraction, next_fraction)
+                   WHEN fraction > next_fraction THEN ST_Reverse(ST_LineSubstring(line, next_fraction, fraction)) END AS segment
+    FROM pairs
+    WHERE next_house - house BETWEEN 4 AND 100
+      AND side_count = parity_count
+      AND (prior_fraction IS NULL OR sign(fraction-prior_fraction) = sign(next_fraction-fraction))
+      AND (following_fraction IS NULL OR sign(following_fraction-next_fraction) = sign(next_fraction-fraction))
+)
+SELECT osm_id, street, street_key, city, state, postcode, house AS low, next_house AS high,
+       ST_AsGeoJSON(segment, 7) AS geometry
+FROM segments
+WHERE ST_GeometryType(segment) = 'ST_LineString' AND ST_Length(segment::geography) BETWEEN 12 AND 350;
+\copy (SELECT * FROM app_log_segments ORDER BY osm_id,street_key,city,state,postcode,low) TO 'segments.csv' WITH (FORMAT csv, HEADER true)
+ROLLBACK;
